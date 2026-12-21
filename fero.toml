@@ -10,6 +10,6 @@ keywords = ["text", "gpu", "glyph", "atlas", "font"]
 
 [dependencies]
 font = "0.1.0"
-gpu = "0.1.0"
+gpu = "0.1.1"
 lru = "0.1.0"
 math = "0.1.0"
