@@ -1,0 +1,419 @@
+//! Integration tests for `text` (atlas packer, WGSL compilation to all 3 backends, real GPU alpha &
+//! SDF rendering).
+
+use font::{Font, FontCollection, LayoutOptions, TextStyle};
+use gpu::{
+    Backends, BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, Device,
+    DeviceDescriptor, Extent3d, Instance, LoadOp, Origin3d, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RequestAdapterOptions, StoreOp, TexelCopyBufferInfo,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor, wgsl_to_hlsl,
+    wgsl_to_msl, wgsl_to_spirv,
+};
+use math::Vec4;
+use text::{
+    AtlasAllocator, ClipRect, TEXT_SHADER_WGSL, TextArea, TextRenderMode, TextRenderer,
+    TextRendererConfig,
+};
+
+fn try_request_gpu() -> Option<(Device, Queue)> {
+    let instance = Instance::new(Backends::PRIMARY);
+    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
+        Ok(a) => a,
+        Err(_) => {
+            if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+                panic!("FERO_GPU_REQUIRE_DEVICE is set but no GPU adapter was found");
+            }
+            return None;
+        }
+    };
+    match adapter.request_device(&DeviceDescriptor::default()) {
+        Ok(dq) => Some(dq),
+        Err(e) => {
+            if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+                panic!("FERO_GPU_REQUIRE_DEVICE is set but request_device failed: {}", e);
+            }
+            None
+        }
+    }
+}
+
+fn build_test_ttf() -> Vec<u8> {
+    fn u16be(b: &mut Vec<u8>, v: u16) {
+        b.push((v >> 8) as u8);
+        b.push((v & 0xff) as u8);
+    }
+    fn u32be(b: &mut Vec<u8>, v: u32) {
+        b.push((v >> 24) as u8);
+        b.push(((v >> 16) & 0xff) as u8);
+        b.push(((v >> 8) & 0xff) as u8);
+        b.push((v & 0xff) as u8);
+    }
+    fn rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+        let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let mut g = Vec::new();
+        u16be(&mut g, 1);
+        u16be(&mut g, x0 as u16);
+        u16be(&mut g, y0 as u16);
+        u16be(&mut g, x1 as u16);
+        u16be(&mut g, y1 as u16);
+        u16be(&mut g, 3);
+        u16be(&mut g, 0);
+        for _ in 0..4 {
+            g.push(1);
+        }
+        let mut px = 0i16;
+        for &(x, _) in pts.iter() {
+            u16be(&mut g, (x - px) as u16);
+            px = x;
+        }
+        let mut py = 0i16;
+        for &(_, y) in pts.iter() {
+            u16be(&mut g, (y - py) as u16);
+            py = y;
+        }
+        while (g.len() & 3) != 0 {
+            g.push(0);
+        }
+        g
+    }
+
+    let mut glyf = Vec::new();
+    let mut loca_offs = Vec::new();
+    loca_offs.push(0u32); // 0: .notdef
+    loca_offs.push(0u32); // 1: space
+    loca_offs.push(glyf.len() as u32); // 2: 'A' solid block [50..650] x [0..700]
+    glyf.extend_from_slice(&rect_glyph(50, 0, 650, 700));
+    loca_offs.push(glyf.len() as u32); // 3: 'B' solid block [50..650] x [0..700]
+    glyf.extend_from_slice(&rect_glyph(50, 0, 650, 700));
+    loca_offs.push(glyf.len() as u32);
+
+    let mut head = vec![0u8; 54];
+    head[18] = (1000u16 >> 8) as u8;
+    head[19] = (1000u16 & 0xff) as u8;
+    head[51] = 1;
+    let mut hhea = vec![0u8; 36];
+    hhea[4] = (800u16 >> 8) as u8;
+    hhea[5] = (800u16 & 0xff) as u8;
+    hhea[6] = ((-200i16) >> 8) as u8;
+    hhea[7] = ((-200i16) & 0xff) as u8;
+    hhea[35] = 4;
+    let mut maxp = Vec::new();
+    u32be(&mut maxp, 0x00010000);
+    u16be(&mut maxp, 4);
+    let mut hmtx = Vec::new();
+    for &adv in [500u16, 300, 750, 750].iter() {
+        u16be(&mut hmtx, adv);
+        u16be(&mut hmtx, 50);
+    }
+    let mut loca = Vec::new();
+    for &off in loca_offs.iter() {
+        u32be(&mut loca, off);
+    }
+    let mut cmap = Vec::new();
+    u16be(&mut cmap, 0);
+    u16be(&mut cmap, 1);
+    u16be(&mut cmap, 3);
+    u16be(&mut cmap, 10);
+    u32be(&mut cmap, 12);
+    u16be(&mut cmap, 12);
+    u16be(&mut cmap, 0);
+    u32be(&mut cmap, 16 + 3 * 12);
+    u32be(&mut cmap, 0);
+    u32be(&mut cmap, 3);
+    for &(s, e, g) in [(32u32, 32, 1), (65, 65, 2), (66, 66, 3)].iter() {
+        u32be(&mut cmap, s);
+        u32be(&mut cmap, e);
+        u32be(&mut cmap, g);
+    }
+
+    let all: Vec<(&[u8], Vec<u8>)> = vec![
+        (b"cmap", cmap),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
+    ];
+    let mut out = Vec::new();
+    u32be(&mut out, 0x00010000);
+    u16be(&mut out, all.len() as u16);
+    u16be(&mut out, 64);
+    u16be(&mut out, 2);
+    u16be(&mut out, 48);
+    let mut off = 12 + all.len() * 16;
+    let mut bodies = Vec::new();
+    for (tag, mut bytes) in all {
+        let len = bytes.len();
+        while (bytes.len() & 3) != 0 {
+            bytes.push(0);
+        }
+        out.extend_from_slice(tag);
+        u32be(&mut out, 0);
+        u32be(&mut out, off as u32);
+        u32be(&mut out, len as u32);
+        off += bytes.len();
+        bodies.push(bytes);
+    }
+    for b in bodies {
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+#[test]
+fn atlas_allocator_shelf_packing_and_reset() {
+    let mut alloc = AtlasAllocator::new(64);
+    let r1 = alloc.allocate(20, 20).unwrap();
+    let r2 = alloc.allocate(20, 18).unwrap();
+    let r3 = alloc.allocate(20, 20).unwrap();
+    let r4 = alloc.allocate(20, 20).unwrap();
+    // r1, r2, r3 fit on the first shelf (1 + 3*21 = 64); r4 wraps to a second shelf
+    assert_eq!(r1.y, 1);
+    assert_eq!(r2.y, 1);
+    assert_eq!(r3.y, 1);
+    assert!(r2.x >= r1.x + r1.width + 1);
+    assert!(r4.y >= r1.y + r1.height + 1);
+    assert!(alloc.occupancy() > 0.35);
+
+    // Exhaust capacity
+    let mut filled = 0;
+    while alloc.allocate(20, 20).is_some() {
+        filled += 1;
+    }
+    assert!(filled >= 3);
+    assert!(alloc.allocate(20, 20).is_none());
+
+    alloc.reset(128);
+    assert_eq!(alloc.size(), 128);
+    assert_eq!(alloc.used_area(), 0);
+    assert!(alloc.allocate(100, 100).is_some());
+}
+
+#[test]
+fn text_shader_wgsl_compiles_to_msl_spirv_and_hlsl() {
+    let msl = wgsl_to_msl(TEXT_SHADER_WGSL).unwrap();
+    assert!(msl.contains("vertex VsOut vs_main"));
+    assert!(msl.contains("fragment float4 fs_main"));
+    assert!(msl.contains("discard_fragment();"));
+
+    let hlsl = wgsl_to_hlsl(TEXT_SHADER_WGSL).unwrap();
+    assert!(hlsl.contains("Texture2D<float4> atlas_tex"));
+    assert!(hlsl.contains("SamplerState atlas_smp"));
+    assert!(hlsl.contains("discard;"));
+
+    let spv = wgsl_to_spirv(TEXT_SHADER_WGSL).unwrap();
+    assert!(spv.len() > 40);
+    assert_eq!(spv[0], 0x07230203);
+}
+
+#[test]
+fn gpu_render_alpha_and_sdf_text_with_clip_rect() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let font = Font::from_bytes(build_test_ttf()).unwrap();
+    let fonts = FontCollection::from_font(font);
+
+    let w = 64u32;
+    let h = 64u32;
+    let target = device
+        .create_texture(&TextureDescriptor {
+            label: Some("text_rt"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let target_view = target
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("text_rb"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    // 1. Alpha coverage mode with clip_rect cutting off the second glyph 'B'
+    let mut renderer = TextRenderer::new(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextRendererConfig {
+            initial_atlas_size: 128,
+            max_atlas_size: 512,
+            mode: TextRenderMode::Alpha,
+            sample_count: 1,
+        },
+    )
+    .unwrap();
+
+    renderer
+        .prepare(
+            &device,
+            &queue,
+            &fonts,
+            (w, h),
+            1.0,
+            &[TextArea {
+                text: "A B",
+                x: 4.0,
+                y: 8.0,
+                color: Vec4::new(1.0, 0.25, 0.0, 1.0),
+                style: TextStyle {
+                    font_size: 24.0,
+                    ..TextStyle::default()
+                },
+                options: LayoutOptions::default(),
+                clip_rect: Some(ClipRect::new(0.0, 0.0, 26.0, 64.0)),
+            }],
+        )
+        .unwrap();
+    assert_eq!(renderer.glyph_count(), 2); // 'A' and 'B' (space produces empty bitmap)
+    assert!(renderer.atlas().cached_glyph_count() >= 2);
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &target_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        renderer.render(&mut pass);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // Left half (x < 26) must contain orange pixels from glyph 'A'
+    let mut lit_left = 0u32;
+    let mut lit_right = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if px[idx] > 200 && px[idx + 1] > 40 && px[idx + 2] < 20 {
+                if x < 26 {
+                    lit_left += 1;
+                } else {
+                    lit_right += 1;
+                }
+            }
+        }
+    }
+    assert!(lit_left > 80, "expected lit glyph pixels in left clip region, got {}", lit_left);
+    assert_eq!(lit_right, 0, "clip_rect must discard all pixels with x >= 26");
+
+    // 2. SDF rendering mode scaled up to 40px
+    let mut sdf_renderer = TextRenderer::new(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextRendererConfig {
+            initial_atlas_size: 128,
+            max_atlas_size: 512,
+            mode: TextRenderMode::Sdf {
+                base_size: 24.0,
+                spread: 4,
+                softness: 0.08,
+            },
+            sample_count: 1,
+        },
+    )
+    .unwrap();
+    sdf_renderer
+        .prepare(
+            &device,
+            &queue,
+            &fonts,
+            (w, h),
+            1.0,
+            &[TextArea {
+                text: "A",
+                x: 8.0,
+                y: 8.0,
+                color: Vec4::new(0.0, 1.0, 0.5, 1.0),
+                style: TextStyle {
+                    font_size: 40.0,
+                    ..TextStyle::default()
+                },
+                options: LayoutOptions::default(),
+                clip_rect: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(sdf_renderer.glyph_count(), 1);
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &target_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc2.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        sdf_renderer.render(&mut pass);
+    }
+    enc2.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc2.finish()]).unwrap();
+
+    let px2 = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    let mut sdf_lit = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            if px2[idx] < 20 && px2[idx + 1] > 200 && px2[idx + 2] > 100 {
+                sdf_lit += 1;
+            }
+        }
+    }
+    assert!(sdf_lit > 200, "expected large crisp SDF glyph pixels, got {}", sdf_lit);
+}
