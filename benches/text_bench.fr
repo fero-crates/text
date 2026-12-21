@@ -1,7 +1,6 @@
-//! Benchmarks for atlas shelf allocation and WGSL text shader compilation.
+//! Benchmarks for glyph atlas shelf allocation.
 
-use gpu::{wgsl_to_hlsl, wgsl_to_msl, wgsl_to_spirv};
-use text::{AtlasAllocator, TEXT_SHADER_WGSL};
+use text::atlas::AtlasAllocator;
 
 #[bench]
 fn bench_atlas_allocate_500_glyphs(b: &mut std::bench::Bencher) {
@@ -16,15 +15,5 @@ fn bench_atlas_allocate_500_glyphs(b: &mut std::bench::Bencher) {
             }
         }
         std::bench::black_box(count)
-    });
-}
-
-#[bench]
-fn bench_text_shader_compile_all_backends(b: &mut std::bench::Bencher) {
-    b.iter(|| {
-        let m = wgsl_to_msl(TEXT_SHADER_WGSL).unwrap().len();
-        let h = wgsl_to_hlsl(TEXT_SHADER_WGSL).unwrap().len();
-        let s = wgsl_to_spirv(TEXT_SHADER_WGSL).unwrap().len();
-        std::bench::black_box(m + h + s)
     });
 }

@@ -7,7 +7,7 @@ Cross-platform GPU text rendering for Fero built on [`font`](https://github.com/
 - **Dynamic `R8Unorm` Glyph Atlas (`GlyphAtlas` + `AtlasAllocator`)**: Shelf bin packer with 1-texel bleed padding + O(1) `lru::LruCache` recency tracking, on-demand glyph rasterization, incremental `Queue::write_texture` uploads, automatic atlas growth (`1024 -> 2048 -> 4096`), and safe reset on overflow.
 - **Single-Draw-Call Instanced Batching (`TextRenderer`)**: Draws all queued `TextArea` or pre-computed `PreparedLayout` blocks in a single `pass.draw(6, glyph_count, 0, 0)` call with per-glyph RGBA color and per-area screen-space `ClipRect`.
 - **HiDPI Retina Support**: Pass `window.scale_factor()` to `prepare(...)` to rasterize crisp physical-pixel glyphs with 1/4-pixel horizontal subpixel positioning.
-- **Unified Alpha & Signed Distance Field (SDF) WGSL Shader**: One pure WGSL shader (`TEXT_SHADER_WGSL`) compiling across Metal, Direct3D 12, Vulkan, and WebGPU — switch between `TextRenderMode::Alpha` (sharp UI/editor text) and `TextRenderMode::Sdf` (smooth zoomed / 3D transformed text via `set_transform(Mat4)`).
+- **Unified Alpha & Signed Distance Field (SDF) WGSL Shader**: Built-in pure WGSL shader compiling automatically across Metal, Direct3D 12, Vulkan, and WebGPU — switch between `TextRenderMode::Alpha` (sharp UI/editor text) and `TextRenderMode::Sdf` (smooth zoomed / 3D transformed text via `set_transform(Mat4)`).
 
 ## Quick Start
 

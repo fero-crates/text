@@ -1,27 +1,29 @@
-//! Cross-platform GPU text rendering for Fero built on [`font`], [`gpu`], and [`math`].
+//! Cross-platform GPU text rendering for Fero built on [`font`], [`gpu`], [`lru`], and [`math`].
 //!
 //! Renders arbitrarily many text blocks (including HiDPI UI text, CJK fallback strings, clipped
 //! scroll areas, and smooth Signed Distance Field text) in a **single batched instanced draw call**
-//! via a dynamically growing `R8Unorm` glyph atlas and a pure WGSL shader targeting Metal,
-//! Direct3D 12, Vulkan, and WebGPU.
+//! via a dynamically growing `R8Unorm` glyph atlas and an internal pure WGSL shader targeting
+//! Metal, Direct3D 12, Vulkan, and WebGPU.
 //!
 //! # Quick Start
 //!
 //! ```fero
-//! use text::{AtlasAllocator, AtlasRect};
+//! use text::{TextRenderMode, TextRendererConfig};
 //!
-//! let mut alloc = AtlasAllocator::new(256);
-//! let r = alloc.allocate(16, 24).unwrap();
-//! assert_eq!(r, AtlasRect { x: 1, y: 1, width: 16, height: 24 });
+//! let cfg = TextRendererConfig {
+//!     mode: TextRenderMode::Alpha,
+//!     ..TextRendererConfig::default()
+//! };
+//! assert_eq!(cfg.initial_atlas_size, 1024);
 //! ```
 
 #![deny(missing_docs)]
 
-mod atlas;
+/// Low-level shelf packer, cache key, and `R8Unorm` glyph texture atlas types.
+pub mod atlas;
 mod renderer;
 
-pub use atlas::{AtlasAllocator, AtlasRect, CachedGlyph, GlyphAtlas, GlyphCacheKey};
+pub use atlas::GlyphAtlas;
 pub use renderer::{
-    ClipRect, PreparedLayout, TEXT_SHADER_WGSL, TextArea, TextRenderMode, TextRenderer,
-    TextRendererConfig,
+    ClipRect, PreparedLayout, TextArea, TextRenderMode, TextRenderer, TextRendererConfig,
 };

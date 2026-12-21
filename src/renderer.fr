@@ -14,11 +14,7 @@ use math::{Mat4, Vec4};
 
 use crate::atlas::{GlyphAtlas, GlyphCacheKey};
 
-/// Cross-platform pure WGSL shader used by [`TextRenderer`] across Metal, Vulkan, DX12, and WebGPU.
-///
-/// Renders instanced glyph quads with per-glyph color, clip rectangle, and unified support for
-/// direct `R8Unorm` analytic coverage as well as smoothstep Signed Distance Field (SDF) text.
-pub const TEXT_SHADER_WGSL: &str = r#"
+const TEXT_SHADER_WGSL: &str = r#"
 struct TextUniforms {
     mvp: mat4x4<f32>,
     sdf_params: vec4<f32>,

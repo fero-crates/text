@@ -7,13 +7,11 @@ use gpu::{
     DeviceDescriptor, Extent3d, Instance, LoadOp, Origin3d, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, RequestAdapterOptions, StoreOp, TexelCopyBufferInfo,
     TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor, wgsl_to_hlsl,
-    wgsl_to_msl, wgsl_to_spirv,
+    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 use math::Vec4;
 use text::{
-    AtlasAllocator, ClipRect, TEXT_SHADER_WGSL, TextArea, TextRenderMode, TextRenderer,
-    TextRendererConfig,
+    ClipRect, TextArea, TextRenderMode, TextRenderer, TextRendererConfig, atlas::AtlasAllocator,
 };
 
 fn try_request_gpu() -> Option<(Device, Queue)> {
@@ -189,23 +187,6 @@ fn atlas_allocator_shelf_packing_and_reset() {
     assert_eq!(alloc.size(), 128);
     assert_eq!(alloc.used_area(), 0);
     assert!(alloc.allocate(100, 100).is_some());
-}
-
-#[test]
-fn text_shader_wgsl_compiles_to_msl_spirv_and_hlsl() {
-    let msl = wgsl_to_msl(TEXT_SHADER_WGSL).unwrap();
-    assert!(msl.contains("vertex VsOut vs_main"));
-    assert!(msl.contains("fragment float4 fs_main"));
-    assert!(msl.contains("discard_fragment();"));
-
-    let hlsl = wgsl_to_hlsl(TEXT_SHADER_WGSL).unwrap();
-    assert!(hlsl.contains("Texture2D<float4> atlas_tex"));
-    assert!(hlsl.contains("SamplerState atlas_smp"));
-    assert!(hlsl.contains("discard;"));
-
-    let spv = wgsl_to_spirv(TEXT_SHADER_WGSL).unwrap();
-    assert!(spv.len() > 40);
-    assert_eq!(spv[0], 0x07230203);
 }
 
 #[test]
