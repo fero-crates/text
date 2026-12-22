@@ -16,14 +16,11 @@ use text::{
 
 fn try_request_gpu() -> Option<(Device, Queue)> {
     let instance = Instance::new(Backends::PRIMARY);
-    let adapter = match instance.request_adapter(&RequestAdapterOptions::default()) {
-        Ok(a) => a,
-        Err(_) => {
-            if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
-                panic!("FERO_GPU_REQUIRE_DEVICE is set but no GPU adapter was found");
-            }
-            return None;
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+            panic!("FERO_GPU_REQUIRE_DEVICE is set but no GPU adapter was found");
         }
+        return None;
     };
     match adapter.request_device(&DeviceDescriptor::default()) {
         Ok(dq) => Some(dq),
