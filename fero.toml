@@ -1,6 +1,6 @@
 [package]
 name = "text"
-version = "0.2.3"
+version = "0.2.4"
 description = "Cross-platform GPU text rendering for Fero with dynamic glyph atlas, instanced batching, and alpha/SDF WGSL shaders"
 license = "MIT"
 repository = "https://github.com/fero-crates/text"
@@ -12,4 +12,4 @@ keywords = ["text", "gpu", "glyph", "atlas", "font"]
 font = "0.2.1"
 gpu = "0.3.3"
 lru = "0.1.0"
-math = "0.1.2"
+math = "0.2.0"

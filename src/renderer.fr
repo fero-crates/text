@@ -10,7 +10,7 @@ use gpu::{
     ShaderSource, ShaderStages, TextureFormat, TextureSampleType, TextureViewDimension,
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexState, VertexStepMode,
 };
-use math::{Mat4, Vec4};
+use math::{Mat4, Vec4, slice_as_bytes};
 
 use crate::atlas::{GlyphAtlas, GlyphCacheKey};
 
@@ -498,32 +498,10 @@ impl TextRenderer {
         // Upload orthographic MVP (top-left origin (0,0) -> (-1,1), bottom-right (vw,vh) -> (1,-1))
         let ortho = screen_ortho_mat4(vw, vh);
         let mvp = ortho * self.transform;
-        let mvp_cols = [
-            mvp.x_axis.x,
-            mvp.x_axis.y,
-            mvp.x_axis.z,
-            mvp.x_axis.w,
-            mvp.y_axis.x,
-            mvp.y_axis.y,
-            mvp.y_axis.z,
-            mvp.y_axis.w,
-            mvp.z_axis.x,
-            mvp.z_axis.y,
-            mvp.z_axis.z,
-            mvp.z_axis.w,
-            mvp.w_axis.x,
-            mvp.w_axis.y,
-            mvp.w_axis.z,
-            mvp.w_axis.w,
-        ];
+        let sdf_vec = Vec4::new(if is_sdf { 1.0 } else { 0.0 }, 0.5, sdf_soft, 0.0);
         let mut uniform_bytes = Vec::with_capacity(80);
-        for &v in mvp_cols.iter() {
-            uniform_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        let sdf_vec = [if is_sdf { 1.0f32 } else { 0.0f32 }, 0.5, sdf_soft, 0.0];
-        for &v in sdf_vec.iter() {
-            uniform_bytes.extend_from_slice(&v.to_le_bytes());
-        }
+        uniform_bytes.extend_from_slice(mvp.as_bytes());
+        uniform_bytes.extend_from_slice(sdf_vec.as_bytes());
         queue.write_buffer(&self.uniform_buf, 0, &uniform_bytes)?;
 
         // Grow instance buffer if needed and upload glyph instances
@@ -538,11 +516,7 @@ impl TextRenderer {
             self.instance_capacity = new_cap;
         }
         if count > 0 {
-            let mut raw = Vec::with_capacity(instance_floats.len() * 4);
-            for &f in instance_floats.iter() {
-                raw.extend_from_slice(&f.to_le_bytes());
-            }
-            queue.write_buffer(&self.instance_buf, 0, &raw)?;
+            queue.write_buffer(&self.instance_buf, 0, slice_as_bytes(&instance_floats))?;
         }
 
         self.glyph_count = count;
