@@ -1,5 +1,8 @@
-//! Dynamic Shelf/Skyline rectangle packer and GPU `R8Unorm` glyph texture atlas.
+//! Dynamic shelf rectangle packer (backed by [`atlas::ShelfAllocator`]) and GPU `R8Unorm` glyph
+//! texture atlas.
 
+pub use atlas::AtlasRect;
+use atlas::ShelfAllocator;
 use font::{Font, FontId, GlyphId, rasterize_glyph, rasterize_sdf};
 use gpu::{
     AddressMode, Device, Extent3d, FilterMode, GpuResult, Origin3d, Queue, Sampler,
@@ -9,66 +12,36 @@ use gpu::{
 };
 use lru::LruCache;
 
-/// Allocated rectangle inside a 2D texture atlas (in texels).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AtlasRect {
-    /// Left X coordinate in texels.
-    pub x: u32,
-    /// Top Y coordinate in texels.
-    pub y: u32,
-    /// Allocated width in texels (excluding 1px bleed padding).
-    pub width: u32,
-    /// Allocated height in texels (excluding 1px bleed padding).
-    pub height: u32,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct Shelf {
-    y: u32,
-    height: u32,
-    cursor_x: u32,
-}
-
-/// Pure-CPU shelf bin packer with 1-texel padding to prevent linear-filtering atlas bleed.
+/// Pure-CPU square shelf bin packer with 1-texel padding to prevent linear-filtering atlas bleed.
+///
+/// Backed by [`atlas::ShelfAllocator`]; kept as a square convenience wrapper for backwards
+/// compatibility with existing `text` users.
 #[derive(Clone, Debug)]
 pub struct AtlasAllocator {
-    size: u32,
-    padding: u32,
-    shelves: Vec<Shelf>,
-    next_y: u32,
-    used_area: u64,
+    inner: ShelfAllocator,
 }
 
 impl AtlasAllocator {
     /// Creates a new square allocator of `size x size` texels with 1px gutter padding.
     pub fn new(size: u32) -> AtlasAllocator {
         AtlasAllocator {
-            size: size.max(64),
-            padding: 1,
-            shelves: Vec::new(),
-            next_y: 1,
-            used_area: 0,
+            inner: ShelfAllocator::square(size.max(64)),
         }
     }
 
     /// Current width and height of the square atlas in texels.
     pub fn size(&self) -> u32 {
-        self.size
+        self.inner.width()
     }
 
     /// Total allocated glyph area (excluding padding) in square texels.
     pub fn used_area(&self) -> u64 {
-        self.used_area
+        self.inner.used_area()
     }
 
     /// Fraction of the atlas area currently occupied (`0.0..=1.0`).
     pub fn occupancy(&self) -> f32 {
-        let total = (self.size as f64) * (self.size as f64);
-        if total <= 0.0 {
-            0.0
-        } else {
-            ((self.used_area as f64) / total) as f32
-        }
+        self.inner.occupancy()
     }
 
     /// Allocates a `width x height` rectangle inside the atlas, returning `None` when full.
@@ -76,67 +49,13 @@ impl AtlasAllocator {
         if width == 0 || height == 0 {
             return Some(AtlasRect::default());
         }
-        let pw = width + self.padding;
-        let ph = height + self.padding;
-        if pw + self.padding > self.size || ph + self.padding > self.size {
-            return None;
-        }
-
-        // Best-height-fit across existing shelves
-        let mut best_idx: Option<usize> = None;
-        let mut best_waste = u32::MAX;
-        for (i, shelf) in self.shelves.iter().enumerate() {
-            if shelf.height >= ph && shelf.cursor_x + pw <= self.size {
-                let waste = shelf.height - ph;
-                if waste < best_waste {
-                    best_waste = waste;
-                    best_idx = Some(i);
-                    if waste == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(idx) = best_idx {
-            let shelf = &mut self.shelves[idx];
-            let rect = AtlasRect {
-                x: shelf.cursor_x,
-                y: shelf.y,
-                width,
-                height,
-            };
-            shelf.cursor_x += pw;
-            self.used_area += (width as u64) * (height as u64);
-            return Some(rect);
-        }
-
-        // Open a new shelf
-        if self.next_y + ph > self.size {
-            return None;
-        }
-        let y = self.next_y;
-        self.next_y += ph;
-        self.shelves.push(Shelf {
-            y,
-            height: ph,
-            cursor_x: self.padding + pw,
-        });
-        self.used_area += (width as u64) * (height as u64);
-        Some(AtlasRect {
-            x: self.padding,
-            y,
-            width,
-            height,
-        })
+        self.inner.allocate(width, height).map(|a| a.rect)
     }
 
     /// Resets all shelves to empty at `new_size`.
     pub fn reset(&mut self, new_size: u32) {
-        self.size = new_size.max(64);
-        self.shelves.clear();
-        self.next_y = self.padding;
-        self.used_area = 0;
+        let sz = new_size.max(64);
+        self.inner.reset(sz, sz);
     }
 }
 
@@ -360,13 +279,10 @@ impl GlyphAtlas {
             )?;
         }
 
-        let inv = 1.0 / (self.allocator.size() as f32);
+        let uv = rect.uv(self.allocator.size(), self.allocator.size());
         let entry = CachedGlyph {
-            uv_min: [(rect.x as f32) * inv, (rect.y as f32) * inv],
-            uv_max: [
-                ((rect.x + rect.width) as f32) * inv,
-                ((rect.y + rect.height) as f32) * inv,
-            ],
+            uv_min: uv.min(),
+            uv_max: uv.max(),
             xmin: rast.metrics.xmin,
             ymin: rast.metrics.ymin,
             width: rect.width,
