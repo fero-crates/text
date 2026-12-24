@@ -118,7 +118,7 @@ pub struct TextRendererConfig {
     pub max_atlas_size: u32,
     /// Glyph shading mode (analytic alpha coverage or SDF).
     pub mode: TextRenderMode,
-    /// MSAA sample count matching the destination [`gpu::RenderPass`] (default `1`).
+    /// MSAA sample count matching the destination `gpu::RenderPass` (default `1`).
     pub sample_count: u32,
 }
 
@@ -177,7 +177,7 @@ pub struct TextArea<'a> {
     pub clip_rect: Option<ClipRect>,
 }
 
-/// A pre-computed [`TextLayout`] positioned at `(x, y)` for zero-relayout rendering.
+/// A pre-computed `font::TextLayout` positioned at `(x, y)` for zero-relayout rendering.
 #[derive(Copy, Clone, Debug)]
 pub struct PreparedLayout<'a> {
     /// Previously computed text layout.
@@ -194,7 +194,7 @@ pub struct PreparedLayout<'a> {
 
 const INSTANCE_STRIDE: u64 = 64; // 4 * vec4<f32> = 16 f32s = 64 bytes
 
-/// Cross-platform batched GPU text renderer powered by [`GlyphAtlas`] and [`gpu`].
+/// Cross-platform batched GPU text renderer powered by [`GlyphAtlas`] and `gpu`.
 ///
 /// Draws all prepared text areas in a **single instanced draw call** (`pass.draw(6, glyph_count, 0,
 /// 0)`).
@@ -523,7 +523,7 @@ impl TextRenderer {
         Ok(())
     }
 
-    /// Records the single batched instanced draw call into an active [`gpu::RenderPass`].
+    /// Records the single batched instanced draw call into an active `gpu::RenderPass`.
     pub fn render(&self, pass: &mut RenderPass) {
         if self.glyph_count == 0 {
             return;

@@ -37,6 +37,9 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
+      - name: Check all targets
+        run: fero check --all-targets -D warnings
+
       - name: Run tests with lint checks (Linux Vulkan / Windows DX12 / macOS Metal)
         env:
           FERO_GPU_REQUIRE_DEVICE: ${{ runner.os == 'Linux' || runner.os == 'Windows' && '1' || '' }}
@@ -45,8 +48,8 @@ jobs:
       - name: Build benchmarks
         run: fero bench --no-run --check -D warnings
 
-      - name: Check documentation coverage
-        run: fero doc --show-coverage --show-missing
+      - name: Check documentation
+        run: fero doc --no-deps -D warnings
 
       - name: Cross-target check
         if: runner.os == 'Linux'

@@ -1,4 +1,4 @@
-//! Cross-platform GPU text rendering for Fero built on [`font`], [`gpu`], [`lru`], and [`math`].
+//! Cross-platform GPU text rendering for Fero built on `font`, `gpu`, `atlas`, `lru`, and `math`.
 //!
 //! Renders arbitrarily many text blocks (including HiDPI UI text, CJK fallback strings, clipped
 //! scroll areas, and smooth Signed Distance Field text) in a **single batched instanced draw call**
@@ -7,14 +7,70 @@
 //!
 //! # Quick Start
 //!
-//! ```fero
-//! use text::{TextRenderMode, TextRendererConfig};
-//!
-//! let cfg = TextRendererConfig {
-//!     mode: TextRenderMode::Alpha,
-//!     ..TextRendererConfig::default()
+//! ```fero,no_run
+//! use font::{FontCollection, LayoutOptions, SystemFonts, TextStyle};
+//! use gpu::{
+//!     Backends, Color, CommandEncoderDescriptor, DeviceDescriptor, Instance, LoadOp,
+//!     RenderPassColorAttachment, RenderPassDescriptor, RequestAdapterOptions, StoreOp,
+//!     TextureFormat, TextureView,
 //! };
-//! assert_eq!(cfg.initial_atlas_size, 1024);
+//! use math::Vec4;
+//! use text::{TextArea, TextRenderer, TextRendererConfig};
+//!
+//! let instance = Instance::new(Backends::PRIMARY);
+//! let adapter = instance
+//!     .request_adapter(&RequestAdapterOptions::default())
+//!     .unwrap();
+//! let (device, queue) = adapter
+//!     .request_device(&DeviceDescriptor::default())
+//!     .unwrap();
+//!
+//! let fonts = FontCollection::from_font(SystemFonts::scan().load_default_sans().unwrap());
+//! let mut renderer = TextRenderer::new(
+//!     &device,
+//!     TextureFormat::Bgra8UnormSrgb,
+//!     TextRendererConfig::default(),
+//! )
+//! .unwrap();
+//!
+//! renderer
+//!     .prepare(
+//!         &device,
+//!         &queue,
+//!         &fonts,
+//!         (800, 600),
+//!         2.0,
+//!         &[TextArea {
+//!             text: "Hello Fero GPU!",
+//!             x: 24.0,
+//!             y: 24.0,
+//!             color: Vec4::ONE,
+//!             style: TextStyle::default(),
+//!             options: LayoutOptions::default(),
+//!             clip_rect: None,
+//!         }],
+//!     )
+//!     .unwrap();
+//!
+//! let draw_to = |target_view: &TextureView| {
+//!     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+//!     {
+//!         let atts = [RenderPassColorAttachment {
+//!             view: target_view,
+//!             resolve_target: None,
+//!             load_op: LoadOp::Clear(Color::BLACK),
+//!             store_op: StoreOp::Store,
+//!         }];
+//!         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+//!             label: None,
+//!             color_attachments: &atts,
+//!             depth_stencil_attachment: None,
+//!         });
+//!         renderer.render(&mut pass);
+//!     }
+//!     queue.submit(vec![encoder.finish()]).unwrap();
+//! };
+//! let _ = draw_to;
 //! ```
 
 #![deny(missing_docs)]

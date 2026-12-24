@@ -1,9 +1,9 @@
-//! Dynamic shelf rectangle packer (backed by [`atlas::ShelfAllocator`]) and GPU `R8Unorm` glyph
+//! Dynamic shelf rectangle packer (backed by `atlas::ShelfAllocator`) and GPU `R8Unorm` glyph
 //! texture atlas.
 
 pub use atlas::AtlasRect;
 use atlas::ShelfAllocator;
-use font::{Font, FontId, GlyphId, rasterize_glyph, rasterize_sdf};
+use font::{Font, FontId, GlyphId};
 use gpu::{
     AddressMode, Device, Extent3d, FilterMode, GpuResult, Origin3d, Queue, Sampler,
     SamplerDescriptor, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
@@ -14,7 +14,7 @@ use lru::LruCache;
 
 /// Pure-CPU square shelf bin packer with 1-texel padding to prevent linear-filtering atlas bleed.
 ///
-/// Backed by [`atlas::ShelfAllocator`]; kept as a square convenience wrapper for backwards
+/// Backed by `atlas::ShelfAllocator`; kept as a square convenience wrapper for backwards
 /// compatibility with existing `text` users.
 #[derive(Clone, Debug)]
 pub struct AtlasAllocator {
@@ -116,7 +116,7 @@ pub struct CachedGlyph {
 ///
 /// Automatically grows up to `max_size` (doubling dimensions) when full, or resets the cache
 /// if already at `max_size`. Incrementally uploads each newly rasterized glyph via
-/// [`gpu::Queue::write_texture`] at its allocated [`Origin3d`].
+/// `gpu::Queue::write_texture` at its allocated `gpu::Origin3d`.
 pub struct GlyphAtlas {
     allocator: AtlasAllocator,
     max_size: u32,
@@ -214,9 +214,9 @@ impl GlyphAtlas {
         let px_size = (key.size_tenths as f32) * 0.1;
         let sub_x = (key.subpixel_bin as f32) * 0.25;
         let rast = if key.is_sdf {
-            rasterize_sdf(font, key.glyph_id, px_size, sdf_spread)
+            font.rasterize_sdf(key.glyph_id, px_size, sdf_spread)
         } else {
-            rasterize_glyph(font, key.glyph_id, px_size, sub_x)
+            font.rasterize_glyph(key.glyph_id, px_size, sub_x)
         };
 
         if rast.metrics.width == 0 || rast.metrics.height == 0 || rast.bitmap.is_empty() {
