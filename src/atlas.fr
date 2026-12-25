@@ -3,7 +3,7 @@
 
 pub use atlas::AtlasRect;
 use atlas::ShelfAllocator;
-use font::{Font, FontId, GlyphId};
+use font::{Font, FontId, GlyphId, RasterizedGlyph};
 use gpu::{
     AddressMode, Device, Extent3d, FilterMode, GpuResult, Origin3d, Queue, Sampler,
     SamplerDescriptor, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
@@ -197,6 +197,93 @@ impl GlyphAtlas {
         self.cache.clear();
     }
 
+    /// Returns an already-cached glyph entry (promoting it to MRU) without rasterizing.
+    pub fn get_cached(&mut self, key: &GlyphCacheKey) -> Option<CachedGlyph> {
+        self.cache.get(key).copied()
+    }
+
+    /// Uploads a pre-rasterized 8-bit coverage glyph (`RasterizedGlyph`) directly into the GPU
+    /// glyph atlas and caches it under `key`.
+    pub fn insert_bitmap(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        key: GlyphCacheKey,
+        glyph: &RasterizedGlyph,
+    ) -> GpuResult<CachedGlyph> {
+        let width = glyph.metrics.width;
+        let height = glyph.metrics.height;
+        let xmin = glyph.metrics.xmin;
+        let ymin = glyph.metrics.ymin;
+        let bitmap = &glyph.bitmap;
+        if width == 0 || height == 0 || bitmap.is_empty() {
+            let empty = CachedGlyph {
+                xmin,
+                ymin,
+                is_sdf: key.is_sdf,
+                ..CachedGlyph::default()
+            };
+            let _ = self.cache.put(key, empty);
+            return Ok(empty);
+        }
+
+        let rect = match self.allocator.allocate(width, height) {
+            Some(r) => r,
+            None => {
+                let cur_sz = self.allocator.size();
+                let next_sz = if cur_sz < self.max_size {
+                    (cur_sz * 2).min(self.max_size)
+                } else {
+                    cur_sz
+                };
+                if next_sz != cur_sz {
+                    let (tex, view) = create_atlas_texture(device, next_sz)?;
+                    self.texture = tex;
+                    self.view = view;
+                    self.generation += 1;
+                }
+                self.allocator.reset(next_sz);
+                self.cache.clear();
+                self.allocator.allocate(width, height).unwrap_or_default()
+            }
+        };
+
+        if rect.width > 0 && rect.height > 0 {
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: rect.x,
+                        y: rect.y,
+                        z: 0,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                bitmap,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rect.width),
+                    rows_per_image: Some(rect.height),
+                },
+                Extent3d::d2(rect.width, rect.height),
+            )?;
+        }
+
+        let uv = rect.uv(self.allocator.size(), self.allocator.size());
+        let entry = CachedGlyph {
+            uv_min: uv.min(),
+            uv_max: uv.max(),
+            xmin,
+            ymin,
+            width: rect.width,
+            height: rect.height,
+            is_sdf: key.is_sdf,
+        };
+        let _ = self.cache.put(key, entry);
+        Ok(entry)
+    }
+
     /// Looks up a cached glyph (promoting it to MRU) or rasterizes and incrementally uploads
     /// it to the GPU atlas.
     pub fn get_or_insert(
@@ -219,78 +306,7 @@ impl GlyphAtlas {
             font.rasterize_glyph(key.glyph_id, px_size, sub_x)
         };
 
-        if rast.metrics.width == 0 || rast.metrics.height == 0 || rast.bitmap.is_empty() {
-            let empty = CachedGlyph {
-                xmin: rast.metrics.xmin,
-                ymin: rast.metrics.ymin,
-                is_sdf: key.is_sdf,
-                ..CachedGlyph::default()
-            };
-            let _ = self.cache.put(key, empty);
-            return Ok(empty);
-        }
-
-        let rect = match self
-            .allocator
-            .allocate(rast.metrics.width, rast.metrics.height)
-        {
-            Some(r) => r,
-            None => {
-                // Grow if below max_size, otherwise clear and re-pack
-                let cur_sz = self.allocator.size();
-                let next_sz = if cur_sz < self.max_size {
-                    (cur_sz * 2).min(self.max_size)
-                } else {
-                    cur_sz
-                };
-                if next_sz != cur_sz {
-                    let (tex, view) = create_atlas_texture(device, next_sz)?;
-                    self.texture = tex;
-                    self.view = view;
-                    self.generation += 1;
-                }
-                self.allocator.reset(next_sz);
-                self.cache.clear();
-                self.allocator
-                    .allocate(rast.metrics.width, rast.metrics.height)
-                    .unwrap_or_default()
-            }
-        };
-
-        if rect.width > 0 && rect.height > 0 {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: Origin3d {
-                        x: rect.x,
-                        y: rect.y,
-                        z: 0,
-                    },
-                    aspect: TextureAspect::All,
-                },
-                &rast.bitmap,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(rect.width),
-                    rows_per_image: Some(rect.height),
-                },
-                Extent3d::d2(rect.width, rect.height),
-            )?;
-        }
-
-        let uv = rect.uv(self.allocator.size(), self.allocator.size());
-        let entry = CachedGlyph {
-            uv_min: uv.min(),
-            uv_max: uv.max(),
-            xmin: rast.metrics.xmin,
-            ymin: rast.metrics.ymin,
-            width: rect.width,
-            height: rect.height,
-            is_sdf: key.is_sdf,
-        };
-        let _ = self.cache.put(key, entry);
-        Ok(entry)
+        self.insert_bitmap(device, queue, key, &rast)
     }
 }
 
