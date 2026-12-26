@@ -2,10 +2,10 @@
 //! texture atlas.
 
 pub use atlas::AtlasRect;
-use atlas::ShelfAllocator;
+use atlas::{AllocId, Allocation, ShelfAllocator};
 use font::{Font, FontId, GlyphId, RasterizedGlyph};
 use gpu::{
-    AddressMode, Device, Extent3d, FilterMode, GpuResult, Origin3d, Queue, Sampler,
+    AddressMode, Device, Extent3d, FilterMode, GpuError, GpuResult, Origin3d, Queue, Sampler,
     SamplerDescriptor, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
     TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
     TextureViewDescriptor,
@@ -16,6 +16,20 @@ use lru::LruCache;
 ///
 /// Backed by `atlas::ShelfAllocator`; kept as a square convenience wrapper for backwards
 /// compatibility with existing `text` users.
+///
+/// # Examples
+///
+/// ```fero
+/// use text::atlas::AtlasAllocator;
+///
+/// let mut alloc = AtlasAllocator::new(128);
+/// let rect = alloc.allocate(24, 32).unwrap();
+/// assert_eq!((rect.width, rect.height), (24, 32));
+/// assert!(alloc.occupancy() > 0.0);
+/// alloc.reset(256);
+/// assert_eq!(alloc.size(), 256);
+/// assert_eq!(alloc.used_area(), 0);
+/// ```
 #[derive(Clone, Debug)]
 pub struct AtlasAllocator {
     inner: ShelfAllocator,
@@ -52,6 +66,14 @@ impl AtlasAllocator {
         self.inner.allocate(width, height).map(|a| a.rect)
     }
 
+    pub(crate) fn allocate_entry(&mut self, width: u32, height: u32) -> Option<Allocation> {
+        self.inner.allocate(width, height)
+    }
+
+    pub(crate) fn deallocate(&mut self, id: AllocId) -> bool {
+        self.inner.deallocate(id)
+    }
+
     /// Resets all shelves to empty at `new_size`.
     pub fn reset(&mut self, new_size: u32) {
         let sz = new_size.max(64);
@@ -76,6 +98,21 @@ pub struct GlyphCacheKey {
 
 impl GlyphCacheKey {
     /// Constructs a cache key from physical pixel size and subpixel bin.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use font::{FontId, GlyphId};
+    /// use text::atlas::GlyphCacheKey;
+    ///
+    /// let alpha = GlyphCacheKey::new(FontId(0), GlyphId(42), 16.25, 2, false);
+    /// assert_eq!(alpha.size_tenths, 163);
+    /// assert_eq!(alpha.subpixel_bin, 2);
+    ///
+    /// // SDF glyphs ignore subpixel phase binning
+    /// let sdf = GlyphCacheKey::new(FontId(0), GlyphId(42), 32.0, 3, true);
+    /// assert_eq!(sdf.subpixel_bin, 0);
+    /// ```
     pub fn new(
         font_id: FontId,
         glyph_id: GlyphId,
@@ -112,6 +149,12 @@ pub struct CachedGlyph {
     pub is_sdf: bool,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct CacheEntry {
+    glyph: CachedGlyph,
+    alloc_id: Option<AllocId>,
+}
+
 /// Dynamic GPU `R8Unorm` texture atlas storing on-demand rasterized glyphs.
 ///
 /// Automatically grows up to `max_size` (doubling dimensions) when full, or resets the cache
@@ -123,13 +166,31 @@ pub struct GlyphAtlas {
     texture: Texture,
     view: TextureView,
     sampler: Sampler,
-    cache: LruCache<GlyphCacheKey, CachedGlyph>,
+    cache: LruCache<GlyphCacheKey, CacheEntry>,
     generation: u64,
+    texture_generation: u64,
 }
 
 impl GlyphAtlas {
     /// Creates a new `R8Unorm` glyph atlas starting at `initial_size` (clamped to `>= 64`)
     /// and allowed to grow up to `max_size`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions};
+    /// use text::GlyphAtlas;
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, _queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    /// let atlas = GlyphAtlas::new(&device, 1024, 4096).unwrap();
+    /// assert_eq!(atlas.size(), 1024);
+    /// ```
     pub fn new(device: &Device, initial_size: u32, max_size: u32) -> GpuResult<GlyphAtlas> {
         let init = initial_size.max(64);
         let max_s = max_size.max(init);
@@ -152,6 +213,7 @@ impl GlyphAtlas {
             sampler,
             cache: LruCache::new(8192),
             generation: 1,
+            texture_generation: 1,
         })
     }
 
@@ -170,9 +232,14 @@ impl GlyphAtlas {
         self.allocator.occupancy()
     }
 
-    /// Monotonically increasing counter bumped whenever the underlying GPU texture is recreated.
+    /// Monotonically increasing counter bumped whenever the atlas texture is resized or its
+    /// cached contents are cleared/reset.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn texture_generation(&self) -> u64 {
+        self.texture_generation
     }
 
     /// Reference to the underlying `R8Unorm` GPU texture view.
@@ -195,15 +262,20 @@ impl GlyphAtlas {
         let sz = self.allocator.size();
         self.allocator.reset(sz);
         self.cache.clear();
+        self.generation += 1;
     }
 
     /// Returns an already-cached glyph entry (promoting it to MRU) without rasterizing.
     pub fn get_cached(&mut self, key: &GlyphCacheKey) -> Option<CachedGlyph> {
-        self.cache.get(key).copied()
+        self.cache.get(key).map(|entry| entry.glyph)
     }
 
     /// Uploads a pre-rasterized 8-bit coverage glyph (`RasterizedGlyph`) directly into the GPU
     /// glyph atlas and caches it under `key`.
+    ///
+    /// Returns `GpuError::Validation` if `glyph.bitmap` is shorter than `width * height` or if
+    /// the glyph dimensions exceed the atlas's `max_size` (accounting for 1-texel padding on
+    /// both edges).
     pub fn insert_bitmap(
         &mut self,
         device: &Device,
@@ -216,59 +288,106 @@ impl GlyphAtlas {
         let xmin = glyph.metrics.xmin;
         let ymin = glyph.metrics.ymin;
         let bitmap = &glyph.bitmap;
-        if width == 0 || height == 0 || bitmap.is_empty() {
+        if width == 0 || height == 0 {
             let empty = CachedGlyph {
                 xmin,
                 ymin,
                 is_sdf: key.is_sdf,
                 ..CachedGlyph::default()
             };
-            let _ = self.cache.put(key, empty);
+            if let Some((_, evicted)) = self.cache.push(
+                key,
+                CacheEntry {
+                    glyph: empty,
+                    alloc_id: None,
+                },
+            ) {
+                if let Some(old_id) = evicted.alloc_id {
+                    self.allocator.deallocate(old_id);
+                }
+            }
             return Ok(empty);
         }
 
-        let rect = match self.allocator.allocate(width, height) {
-            Some(r) => r,
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| GpuError::Validation("glyph bitmap dimensions overflow".to_string()))?;
+        if bitmap.len() < expected_len {
+            return Err(GpuError::Validation(
+                format!(
+                "glyph bitmap length {} is smaller than {}x{} ({} bytes)",
+                bitmap.len(),
+                width,
+                height,
+                expected_len
+            ),
+            ));
+        }
+        if width.checked_add(2).map_or(true, |w| w > self.max_size)
+            || height.checked_add(2).map_or(true, |h| h > self.max_size)
+        {
+            return Err(GpuError::Validation(
+                format!(
+                "glyph bitmap {}x{} exceeds maximum atlas size {}x{}",
+                width, height, self.max_size, self.max_size
+            ),
+            ));
+        }
+
+        let alloc = match self.allocator.allocate_entry(width, height) {
+            Some(a) => a,
             None => {
                 let cur_sz = self.allocator.size();
-                let next_sz = if cur_sz < self.max_size {
-                    (cur_sz * 2).min(self.max_size)
-                } else {
-                    cur_sz
-                };
+                let need = width.max(height).saturating_add(2);
+                let mut next_sz = cur_sz;
+                if next_sz < self.max_size {
+                    next_sz = next_sz.saturating_mul(2).min(self.max_size);
+                    while next_sz < need && next_sz < self.max_size {
+                        next_sz = next_sz.saturating_mul(2).min(self.max_size);
+                    }
+                }
                 if next_sz != cur_sz {
                     let (tex, view) = create_atlas_texture(device, next_sz)?;
                     self.texture = tex;
                     self.view = view;
-                    self.generation += 1;
+                    self.texture_generation += 1;
                 }
                 self.allocator.reset(next_sz);
                 self.cache.clear();
-                self.allocator.allocate(width, height).unwrap_or_default()
+                self.generation += 1;
+                self.allocator
+                    .allocate_entry(width, height)
+                    .ok_or_else(|| {
+                        GpuError::Validation(
+                            format!(
+                        "glyph bitmap {}x{} failed to allocate in {}x{} atlas",
+                        width, height, next_sz, next_sz
+                    ),
+                        )
+                    })?
             }
         };
 
-        if rect.width > 0 && rect.height > 0 {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &self.texture,
-                    mip_level: 0,
-                    origin: Origin3d {
-                        x: rect.x,
-                        y: rect.y,
-                        z: 0,
-                    },
-                    aspect: TextureAspect::All,
+        let rect = alloc.rect;
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: Origin3d {
+                    x: rect.x,
+                    y: rect.y,
+                    z: 0,
                 },
-                bitmap,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(rect.width),
-                    rows_per_image: Some(rect.height),
-                },
-                Extent3d::d2(rect.width, rect.height),
-            )?;
-        }
+                aspect: TextureAspect::All,
+            },
+            &bitmap[..expected_len],
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(rect.width),
+                rows_per_image: Some(rect.height),
+            },
+            Extent3d::d2(rect.width, rect.height),
+        )?;
 
         let uv = rect.uv(self.allocator.size(), self.allocator.size());
         let entry = CachedGlyph {
@@ -280,12 +399,44 @@ impl GlyphAtlas {
             height: rect.height,
             is_sdf: key.is_sdf,
         };
-        let _ = self.cache.put(key, entry);
+        if let Some((_, evicted)) = self.cache.push(
+            key,
+            CacheEntry {
+                glyph: entry,
+                alloc_id: Some(alloc.id),
+            },
+        ) {
+            if let Some(old_id) = evicted.alloc_id {
+                self.allocator.deallocate(old_id);
+            }
+        }
         Ok(entry)
     }
 
     /// Looks up a cached glyph (promoting it to MRU) or rasterizes and incrementally uploads
     /// it to the GPU atlas.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::{Font, FontId};
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions};
+    /// use text::atlas::{GlyphAtlas, GlyphCacheKey};
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    /// let font = Font::from_file("/path/to/font.ttf").unwrap();
+    /// let mut atlas = GlyphAtlas::new(&device, 512, 2048).unwrap();
+    /// let gid = font.lookup_glyph('A');
+    /// let key = GlyphCacheKey::new(FontId(0), gid, 24.0, 0, false);
+    /// let cached = atlas.get_or_insert(&device, &queue, &font, key, 4).unwrap();
+    /// assert!(cached.width > 0);
+    /// ```
     pub fn get_or_insert(
         &mut self,
         device: &Device,
@@ -294,8 +445,8 @@ impl GlyphAtlas {
         key: GlyphCacheKey,
         sdf_spread: u32,
     ) -> GpuResult<CachedGlyph> {
-        if let Some(&cached) = self.cache.get(&key) {
-            return Ok(cached);
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.glyph);
         }
 
         let px_size = (key.size_tenths as f32) * 0.1;

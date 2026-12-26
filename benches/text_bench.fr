@@ -1,6 +1,7 @@
-//! Benchmarks for glyph atlas shelf allocation.
+//! Benchmarks for glyph atlas shelf allocation and cache key generation.
 
-use text::atlas::AtlasAllocator;
+use font::{FontId, GlyphId};
+use text::atlas::{AtlasAllocator, GlyphCacheKey};
 
 #[bench]
 fn bench_atlas_allocate_500_glyphs(b: &mut std::bench::Bencher) {
@@ -15,5 +16,45 @@ fn bench_atlas_allocate_500_glyphs(b: &mut std::bench::Bencher) {
             }
         }
         std::bench::black_box(count)
+    });
+}
+
+#[bench]
+fn bench_atlas_allocate_and_reset_cycles(b: &mut std::bench::Bencher) {
+    let mut alloc = AtlasAllocator::new(256);
+    b.iter(|| {
+        let mut count = 0u32;
+        for i in 0..200u32 {
+            let w = 12 + (i % 16);
+            let h = 16 + (i % 14);
+            if alloc.allocate(w, h).is_none() {
+                alloc.reset(256);
+                if alloc.allocate(w, h).is_some() {
+                    count += 1;
+                }
+            } else {
+                count += 1;
+            }
+        }
+        alloc.reset(256);
+        std::bench::black_box(count)
+    });
+}
+
+#[bench]
+fn bench_glyph_cache_key_construction(b: &mut std::bench::Bencher) {
+    b.iter(|| {
+        let mut acc = 0u32;
+        for i in 0..1000u32 {
+            let key = GlyphCacheKey::new(
+                FontId((i & 3) as usize),
+                GlyphId((i % 256) as u16),
+                12.0 + ((i % 24) as f32) * 0.5,
+                (i & 3) as u8,
+                (i & 7) == 0,
+            );
+            acc = acc.wrapping_add(key.size_tenths);
+        }
+        std::bench::black_box(acc)
     });
 }

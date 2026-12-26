@@ -4,7 +4,7 @@ use font::{FontCollection, LayoutOptions, TextLayout, TextStyle};
 use gpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Buffer, BufferBindingType,
-    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, Device, FragmentState,
+    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, Device, FragmentState, GpuError,
     GpuResult, MultisampleState, PipelineLayoutDescriptor, PrimitiveState, Queue, RenderPass,
     RenderPipeline, RenderPipelineDescriptor, SamplerBindingType, ShaderModuleDescriptor,
     ShaderSource, ShaderStages, TextureFormat, TextureSampleType, TextureViewDimension,
@@ -68,12 +68,14 @@ fn vs_main(
 
 @fragment
 fn fs_main(frag: VsOut) -> @location(0) vec4<f32> {
-    if (frag.screen_pos.x < frag.clip_rect.x
-        || frag.screen_pos.y < frag.clip_rect.y
-        || frag.screen_pos.x > frag.clip_rect.z
-        || frag.screen_pos.y > frag.clip_rect.w)
-    {
-        discard;
+    if (frag.clip_rect.x <= frag.clip_rect.z) {
+        if (frag.screen_pos.x < frag.clip_rect.x
+            || frag.screen_pos.y < frag.clip_rect.y
+            || frag.screen_pos.x > frag.clip_rect.z
+            || frag.screen_pos.y > frag.clip_rect.w)
+        {
+            discard;
+        }
     }
     let sample_val = textureSample(atlas_tex, atlas_smp, frag.uv).x;
     var cov: f32 = sample_val;
@@ -110,6 +112,17 @@ impl Default for TextRenderMode {
 }
 
 /// Configuration for creating a [`TextRenderer`].
+///
+/// # Examples
+///
+/// ```fero
+/// use text::{TextRenderMode, TextRendererConfig};
+///
+/// let cfg = TextRendererConfig::default();
+/// assert_eq!(cfg.initial_atlas_size, 1024);
+/// assert_eq!(cfg.max_atlas_size, 4096);
+/// assert_eq!(cfg.mode, TextRenderMode::Alpha);
+/// ```
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct TextRendererConfig {
     /// Initial square atlas texture dimension in texels (default `1024`).
@@ -148,6 +161,16 @@ pub struct ClipRect {
 
 impl ClipRect {
     /// Creates a clip rectangle at `(x, y)` with size `(width, height)`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use text::ClipRect;
+    ///
+    /// let clip = ClipRect::new(16.0, 24.0, 200.0, 80.0);
+    /// assert_eq!(clip.x, 16.0);
+    /// assert_eq!(clip.height, 80.0);
+    /// ```
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> ClipRect {
         ClipRect {
             x,
@@ -200,7 +223,7 @@ const INSTANCE_STRIDE: u64 = 64; // 4 * vec4<f32> = 16 f32s = 64 bytes
 /// 0)`).
 pub struct TextRenderer {
     atlas: GlyphAtlas,
-    atlas_generation: u64,
+    atlas_texture_generation: u64,
     mode: TextRenderMode,
     bgl: BindGroupLayout,
     bind_group: BindGroup,
@@ -220,7 +243,7 @@ impl TextRenderer {
         config: TextRendererConfig,
     ) -> GpuResult<TextRenderer> {
         let atlas = GlyphAtlas::new(device, config.initial_atlas_size, config.max_atlas_size)?;
-        let atlas_generation = atlas.generation();
+        let atlas_texture_generation = atlas.texture_generation();
 
         let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("text_bgl"),
@@ -331,7 +354,7 @@ impl TextRenderer {
 
         Ok(TextRenderer {
             atlas,
-            atlas_generation,
+            atlas_texture_generation,
             mode: config.mode,
             bgl,
             bind_group,
@@ -345,6 +368,29 @@ impl TextRenderer {
     }
 
     /// Sets an optional 2D/3D model transform multiplied with the viewport orthographic projection.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions, TextureFormat};
+    /// use math::{Mat4, Vec3};
+    /// use text::{TextRenderer, TextRendererConfig};
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, _queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    /// let mut renderer = TextRenderer::new(
+    ///     &device,
+    ///     TextureFormat::Rgba8Unorm,
+    ///     TextRendererConfig::default(),
+    /// )
+    /// .unwrap();
+    /// renderer.set_transform(Mat4::from_translation(Vec3::new(32.0, 16.0, 0.0)));
+    /// ```
     pub fn set_transform(&mut self, transform: Mat4) {
         self.transform = transform;
     }
@@ -374,6 +420,48 @@ impl TextRenderer {
     ///
     /// `viewport` is `(width, height)` in **logical** pixels; `scale_factor` is the HiDPI scale
     /// (e.g. `2.0` on Retina displays so glyphs are rasterized at crisp physical resolution).
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::{FontCollection, LayoutOptions, SystemFonts, TextStyle};
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions, TextureFormat};
+    /// use math::Vec4;
+    /// use text::{TextArea, TextRenderer, TextRendererConfig};
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    /// let fonts = FontCollection::from_font(SystemFonts::scan().load_default_sans().unwrap());
+    /// let mut renderer = TextRenderer::new(
+    ///     &device,
+    ///     TextureFormat::Rgba8Unorm,
+    ///     TextRendererConfig::default(),
+    /// )
+    /// .unwrap();
+    /// renderer
+    ///     .prepare(
+    ///         &device,
+    ///         &queue,
+    ///         &fonts,
+    ///         (640, 480),
+    ///         1.0,
+    ///         &[TextArea {
+    ///             text: "Hello!",
+    ///             x: 16.0,
+    ///             y: 16.0,
+    ///             color: Vec4::ONE,
+    ///             style: TextStyle::default(),
+    ///             options: LayoutOptions::default(),
+    ///             clip_rect: None,
+    ///         }],
+    ///     )
+    ///     .unwrap();
+    /// ```
     pub fn prepare(
         &mut self,
         device: &Device,
@@ -401,6 +489,55 @@ impl TextRenderer {
     }
 
     /// Prepares pre-computed [`PreparedLayout`] items without re-running line wrapping or shaping.
+    ///
+    /// If the glyph atlas grows or resets mid-frame, packing automatically restarts so every
+    /// emitted glyph instance references valid UVs in the current atlas generation.
+    ///
+    /// # Examples
+    ///
+    /// ```fero,no_run
+    /// use font::{FontCollection, LayoutOptions, SystemFonts, TextLayout, TextStyle};
+    /// use gpu::{Backends, DeviceDescriptor, Instance, RequestAdapterOptions, TextureFormat};
+    /// use math::Vec4;
+    /// use text::{PreparedLayout, TextRenderer, TextRendererConfig};
+    ///
+    /// let instance = Instance::new(Backends::PRIMARY);
+    /// let adapter = instance
+    ///     .request_adapter(&RequestAdapterOptions::default())
+    ///     .unwrap();
+    /// let (device, queue) = adapter
+    ///     .request_device(&DeviceDescriptor::default())
+    ///     .unwrap();
+    /// let fonts = FontCollection::from_font(SystemFonts::scan().load_default_sans().unwrap());
+    /// let layout = TextLayout::compute(
+    ///     &fonts,
+    ///     "Cached layout",
+    ///     TextStyle::default(),
+    ///     LayoutOptions::default(),
+    /// );
+    /// let mut renderer = TextRenderer::new(
+    ///     &device,
+    ///     TextureFormat::Rgba8Unorm,
+    ///     TextRendererConfig::default(),
+    /// )
+    /// .unwrap();
+    /// renderer
+    ///     .prepare_layouts(
+    ///         &device,
+    ///         &queue,
+    ///         &fonts,
+    ///         (640, 480),
+    ///         1.0,
+    ///         &[PreparedLayout {
+    ///             layout: &layout,
+    ///             x: 16.0,
+    ///             y: 16.0,
+    ///             color: Vec4::ONE,
+    ///             clip_rect: None,
+    ///         }],
+    ///     )
+    ///     .unwrap();
+    /// ```
     pub fn prepare_layouts(
         &mut self,
         device: &Device,
@@ -425,74 +562,110 @@ impl TextRenderer {
         };
 
         let mut instance_floats: Vec<f32> = Vec::new();
-        let mut count = 0u32;
+        let mut had_in_place_reset = false;
 
-        for item in layouts.iter() {
-            let clip = match item.clip_rect {
-                Some(c) => [c.x, c.y, c.x + c.width, c.y + c.height],
-                None => [-1.0e6, -1.0e6, 1.0e6, 1.0e6],
-            };
-            for g in item.layout.glyphs().iter() {
-                let Some(font) = fonts.get(g.font_id) else {
-                    continue;
+        loop {
+            instance_floats.clear();
+            let mut frame_gen = self.atlas.generation();
+            let mut size_before = self.atlas.size();
+            let mut needs_retry = false;
+
+            for item in layouts.iter() {
+                let clip = match item.clip_rect {
+                    Some(c) => [c.x, c.y, c.x + c.width.max(0.0), c.y + c.height.max(0.0)],
+                    None => [1.0, 1.0, -1.0, -1.0],
                 };
-                let (rast_px, draw_scale) = if is_sdf {
-                    (sdf_base, g.font_size / sdf_base)
-                } else {
-                    (g.font_size * sf, inv_sf)
-                };
-                let key =
-                    GlyphCacheKey::new(g.font_id, g.glyph_id, rast_px, g.subpixel_bin, is_sdf);
-                let cached = self
-                    .atlas
-                    .get_or_insert(device, queue, font, key, sdf_spread)?;
-                if cached.width == 0 || cached.height == 0 {
-                    continue;
+                for g in item.layout.glyphs().iter() {
+                    let Some(font) = fonts.get(g.font_id) else {
+                        continue;
+                    };
+                    let (rast_px, draw_scale) = if is_sdf {
+                        (sdf_base, g.font_size / sdf_base)
+                    } else {
+                        (g.font_size * sf, inv_sf)
+                    };
+                    let key =
+                        GlyphCacheKey::new(g.font_id, g.glyph_id, rast_px, g.subpixel_bin, is_sdf);
+                    let cached = self
+                        .atlas
+                        .get_or_insert(device, queue, font, key, sdf_spread)?;
+
+                    let cur_gen = self.atlas.generation();
+                    if cur_gen != frame_gen {
+                        let cur_size = self.atlas.size();
+                        let grew = cur_size > size_before;
+                        if !grew {
+                            if had_in_place_reset {
+                                return Err(GpuError::Validation(
+                                    "frame glyphs exceed maximum glyph atlas capacity".to_string(),
+                                ));
+                            }
+                            had_in_place_reset = true;
+                        }
+                        if !instance_floats.is_empty() {
+                            needs_retry = true;
+                            break;
+                        }
+                        frame_gen = cur_gen;
+                        size_before = cur_size;
+                    }
+
+                    if cached.width == 0 || cached.height == 0 {
+                        continue;
+                    }
+
+                    let quad_w = (cached.width as f32) * draw_scale;
+                    let quad_h = (cached.height as f32) * draw_scale;
+                    let pen_x = if is_sdf {
+                        item.x + g.x
+                    } else {
+                        ((item.x + g.x) * sf).floor() * inv_sf
+                    };
+                    let base_y = if is_sdf {
+                        item.y + g.baseline_y
+                    } else {
+                        ((item.y + g.baseline_y) * sf).round() * inv_sf
+                    };
+                    let qx = pen_x + (cached.xmin as f32) * draw_scale;
+                    let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * draw_scale;
+
+                    // pos_size
+                    instance_floats.push(qx);
+                    instance_floats.push(qy);
+                    instance_floats.push(quad_w);
+                    instance_floats.push(quad_h);
+                    // uv_rect
+                    instance_floats.push(cached.uv_min[0]);
+                    instance_floats.push(cached.uv_min[1]);
+                    instance_floats.push(cached.uv_max[0]);
+                    instance_floats.push(cached.uv_max[1]);
+                    // color
+                    instance_floats.push(item.color.x);
+                    instance_floats.push(item.color.y);
+                    instance_floats.push(item.color.z);
+                    instance_floats.push(item.color.w);
+                    // clip_rect
+                    instance_floats.push(clip[0]);
+                    instance_floats.push(clip[1]);
+                    instance_floats.push(clip[2]);
+                    instance_floats.push(clip[3]);
                 }
+                if needs_retry {
+                    break;
+                }
+            }
 
-                let quad_w = (cached.width as f32) * draw_scale;
-                let quad_h = (cached.height as f32) * draw_scale;
-                let pen_x = if is_sdf {
-                    item.x + g.x
-                } else {
-                    ((item.x + g.x) * sf).floor() * inv_sf
-                };
-                let base_y = if is_sdf {
-                    item.y + g.baseline_y
-                } else {
-                    ((item.y + g.baseline_y) * sf).round() * inv_sf
-                };
-                let qx = pen_x + (cached.xmin as f32) * draw_scale;
-                let qy = base_y - ((cached.ymin + cached.height as i32) as f32) * draw_scale;
-
-                // pos_size
-                instance_floats.push(qx);
-                instance_floats.push(qy);
-                instance_floats.push(quad_w);
-                instance_floats.push(quad_h);
-                // uv_rect
-                instance_floats.push(cached.uv_min[0]);
-                instance_floats.push(cached.uv_min[1]);
-                instance_floats.push(cached.uv_max[0]);
-                instance_floats.push(cached.uv_max[1]);
-                // color
-                instance_floats.push(item.color.x);
-                instance_floats.push(item.color.y);
-                instance_floats.push(item.color.z);
-                instance_floats.push(item.color.w);
-                // clip_rect
-                instance_floats.push(clip[0]);
-                instance_floats.push(clip[1]);
-                instance_floats.push(clip[2]);
-                instance_floats.push(clip[3]);
-                count += 1;
+            if !needs_retry {
+                break;
             }
         }
 
+        let count = (instance_floats.len() / 16) as u32;
+
         // Rebuild BindGroup if the atlas grew and replaced its GPU texture
-        if self.atlas.generation() != self.atlas_generation {
+        if self.atlas.texture_generation() != self.atlas_texture_generation {
             self.bind_group = build_bind_group(device, &self.bgl, &self.uniform_buf, &self.atlas)?;
-            self.atlas_generation = self.atlas.generation();
+            self.atlas_texture_generation = self.atlas.texture_generation();
         }
 
         // Upload orthographic MVP (top-left origin (0,0) -> (-1,1), bottom-right (vw,vh) -> (1,-1))

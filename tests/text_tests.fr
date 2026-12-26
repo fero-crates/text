@@ -1,17 +1,21 @@
 //! Integration tests for `text` (atlas packer, WGSL compilation to all 3 backends, real GPU alpha &
 //! SDF rendering).
 
-use font::{Font, FontCollection, LayoutOptions, TextStyle};
+use font::{
+    Font, FontCollection, FontId, GlyphId, GlyphMetrics, LayoutOptions, RasterizedGlyph,
+    TextLayout, TextStyle,
+};
 use gpu::{
     Backends, BufferDescriptor, BufferUsages, Color, CommandEncoderDescriptor, Device,
-    DeviceDescriptor, Extent3d, Instance, LoadOp, Origin3d, Queue, RenderPassColorAttachment,
-    RenderPassDescriptor, RequestAdapterOptions, StoreOp, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    DeviceDescriptor, Extent3d, GpuError, Instance, LoadOp, Origin3d, Queue,
+    RenderPassColorAttachment, RenderPassDescriptor, RequestAdapterOptions, StoreOp,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
-use math::Vec4;
+use math::{Mat4, Vec3, Vec4};
 use text::{
-    ClipRect, TextArea, TextRenderMode, TextRenderer, TextRendererConfig, atlas::AtlasAllocator,
+    ClipRect, PreparedLayout, TextArea, TextRenderMode, TextRenderer, TextRendererConfig,
+    atlas::{AtlasAllocator, GlyphAtlas, GlyphCacheKey},
 };
 
 fn try_request_gpu() -> Option<(Device, Queue)> {
@@ -184,6 +188,35 @@ fn atlas_allocator_shelf_packing_and_reset() {
     assert_eq!(alloc.size(), 128);
     assert_eq!(alloc.used_area(), 0);
     assert!(alloc.allocate(100, 100).is_some());
+}
+
+#[test]
+fn glyph_cache_key_quantization_and_sdf_bin() {
+    let k1 = GlyphCacheKey::new(FontId(0), GlyphId(2), 16.04, 2, false);
+    let k2 = GlyphCacheKey::new(FontId(0), GlyphId(2), 16.01, 2, false);
+    assert_eq!(k1, k2);
+    assert_eq!(k1.size_tenths, 160);
+    assert_eq!(k1.subpixel_bin, 2);
+
+    let sdf1 = GlyphCacheKey::new(FontId(1), GlyphId(3), 32.0, 1, true);
+    let sdf2 = GlyphCacheKey::new(FontId(1), GlyphId(3), 32.0, 3, true);
+    assert_eq!(sdf1, sdf2);
+    assert_eq!(sdf1.subpixel_bin, 0);
+}
+
+#[test]
+fn clip_rect_and_config_defaults() {
+    let clip = ClipRect::new(4.0, 8.0, 120.0, 40.0);
+    assert_eq!(clip.x, 4.0);
+    assert_eq!(clip.y, 8.0);
+    assert_eq!(clip.width, 120.0);
+    assert_eq!(clip.height, 40.0);
+
+    let cfg = TextRendererConfig::default();
+    assert_eq!(cfg.initial_atlas_size, 1024);
+    assert_eq!(cfg.max_atlas_size, 4096);
+    assert_eq!(cfg.mode, TextRenderMode::Alpha);
+    assert_eq!(cfg.sample_count, 1);
 }
 
 #[test]
@@ -394,4 +427,293 @@ fn gpu_render_alpha_and_sdf_text_with_clip_rect() {
         }
     }
     assert!(sdf_lit > 200, "expected large crisp SDF glyph pixels, got {}", sdf_lit);
+}
+
+#[test]
+fn gpu_atlas_mid_frame_growth_and_bind_group_rebuild() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let font = Font::from_bytes(build_test_ttf()).unwrap();
+    let fonts = FontCollection::from_font(font);
+
+    let w = 128u32;
+    let h = 64u32;
+    let target = device
+        .create_texture(&TextureDescriptor {
+            label: Some("text_grow_rt"),
+            size: Extent3d::d2(w, h),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        })
+        .unwrap();
+    let target_view = target
+        .create_view(&TextureViewDescriptor::default())
+        .unwrap();
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("text_grow_rb"),
+            size: (w * h * 4) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+
+    // Start with the smallest 64x64 atlas so a single frame with multiple sizes overflows
+    // mid-frame, forcing atlas growth + frame re-packing + BindGroup rebuild!
+    let mut renderer = TextRenderer::new(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextRendererConfig {
+            initial_atlas_size: 64,
+            max_atlas_size: 512,
+            mode: TextRenderMode::Alpha,
+            sample_count: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(renderer.atlas().size(), 64);
+
+    renderer
+        .prepare(
+            &device,
+            &queue,
+            &fonts,
+            (w, h),
+            1.0,
+            &[
+                TextArea {
+                    text: "A",
+                    x: 4.0,
+                    y: 4.0,
+                    color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+                    style: TextStyle {
+                        font_size: 36.0,
+                        ..TextStyle::default()
+                    },
+                    options: LayoutOptions::default(),
+                    clip_rect: None,
+                },
+                TextArea {
+                    text: "B",
+                    x: 34.0,
+                    y: 4.0,
+                    color: Vec4::new(0.0, 1.0, 0.0, 1.0),
+                    style: TextStyle {
+                        font_size: 40.0,
+                        ..TextStyle::default()
+                    },
+                    options: LayoutOptions::default(),
+                    clip_rect: None,
+                },
+                TextArea {
+                    text: "A",
+                    x: 68.0,
+                    y: 4.0,
+                    color: Vec4::new(0.0, 0.0, 1.0, 1.0),
+                    style: TextStyle {
+                        font_size: 44.0,
+                        ..TextStyle::default()
+                    },
+                    options: LayoutOptions::default(),
+                    clip_rect: None,
+                },
+                TextArea {
+                    text: "B",
+                    x: 100.0,
+                    y: 4.0,
+                    color: Vec4::new(1.0, 1.0, 0.0, 1.0),
+                    style: TextStyle {
+                        font_size: 48.0,
+                        ..TextStyle::default()
+                    },
+                    options: LayoutOptions::default(),
+                    clip_rect: None,
+                },
+            ],
+        )
+        .unwrap();
+
+    assert!(
+        renderer.atlas().size() > 64,
+        "expected atlas to grow beyond 64, got {}",
+        renderer.atlas().size()
+    );
+    assert!(renderer.atlas().generation() > 1);
+    assert_eq!(renderer.glyph_count(), 4);
+
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let atts = [RenderPassColorAttachment {
+            view: &target_view,
+            resolve_target: None,
+            load_op: LoadOp::Clear(Color::BLACK),
+            store_op: StoreOp::Store,
+        }];
+        let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            label: None,
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        });
+        renderer.render(&mut pass);
+    }
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: &target,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &rb,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+        },
+        Extent3d::d2(w, h),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+
+    let px = rb.read_blocking(&device, 0, (w * h * 4) as u64).unwrap();
+    // First glyph (red, left) AND last glyph (yellow, right) must both render cleanly after
+    // mid-frame atlas growth and re-packing!
+    let mut red_px = 0u32;
+    let mut yellow_px = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if px[i] > 200 && px[i + 1] < 20 && px[i + 2] < 20 {
+                red_px += 1;
+            } else if px[i] > 200 && px[i + 1] > 200 && px[i + 2] < 20 {
+                yellow_px += 1;
+            }
+        }
+    }
+    assert!(red_px > 100, "first glyph before mid-frame grow was lost: red_px={}", red_px);
+    assert!(yellow_px > 100, "last glyph after mid-frame grow was lost: yellow_px={}", yellow_px);
+}
+
+#[test]
+fn gpu_oversized_glyph_and_truncated_bitmap_return_error() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let mut atlas = GlyphAtlas::new(&device, 64, 64).unwrap();
+    let key = GlyphCacheKey::new(FontId(0), GlyphId(2), 100.0, 0, false);
+
+    // Bitmap larger than max_size - 2 (62) must return Validation error, not cache a 0x0 glyph
+    let oversized = RasterizedGlyph {
+        metrics: GlyphMetrics {
+            width: 63,
+            height: 63,
+            ..GlyphMetrics::default()
+        },
+        bitmap: vec![255u8; 63 * 63],
+    };
+    assert!(matches!(
+        atlas.insert_bitmap(&device, &queue, key, &oversized),
+        Err(GpuError::Validation(_))
+    ));
+    assert_eq!(atlas.cached_glyph_count(), 0);
+
+    // Truncated bitmap (len < width * height) must return Validation error
+    let truncated = RasterizedGlyph {
+        metrics: GlyphMetrics {
+            width: 16,
+            height: 16,
+            ..GlyphMetrics::default()
+        },
+        bitmap: vec![255u8; 10],
+    };
+    assert!(matches!(
+        atlas.insert_bitmap(&device, &queue, key, &truncated),
+        Err(GpuError::Validation(_))
+    ));
+    assert_eq!(atlas.cached_glyph_count(), 0);
+}
+
+#[test]
+fn gpu_prepared_layout_set_transform_clear_and_empty_text() {
+    let Some((device, queue)) = try_request_gpu() else {
+        return;
+    };
+
+    let font = Font::from_bytes(build_test_ttf()).unwrap();
+    let fonts = FontCollection::from_font(font);
+
+    let mut renderer = TextRenderer::new(
+        &device,
+        TextureFormat::Rgba8Unorm,
+        TextRendererConfig {
+            initial_atlas_size: 128,
+            max_atlas_size: 256,
+            mode: TextRenderMode::Alpha,
+            sample_count: 1,
+        },
+    )
+    .unwrap();
+
+    // Empty text produces zero glyph instances
+    renderer
+        .prepare(
+            &device,
+            &queue,
+            &fonts,
+            (64, 64),
+            1.0,
+            &[TextArea {
+                text: "",
+                x: 0.0,
+                y: 0.0,
+                color: Vec4::ONE,
+                style: TextStyle::default(),
+                options: LayoutOptions::default(),
+                clip_rect: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(renderer.glyph_count(), 0);
+
+    // Pre-computed PreparedLayout with custom model transform
+    let layout = TextLayout::compute(
+        &fonts,
+        "AB",
+        TextStyle {
+            font_size: 20.0,
+            ..TextStyle::default()
+        },
+        LayoutOptions::default(),
+    );
+    renderer.set_transform(Mat4::from_translation(Vec3::new(10.0, 5.0, 0.0)));
+    renderer
+        .prepare_layouts(
+            &device,
+            &queue,
+            &fonts,
+            (64, 64),
+            1.0,
+            &[PreparedLayout {
+                layout: &layout,
+                x: 4.0,
+                y: 4.0,
+                color: Vec4::ONE,
+                clip_rect: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(renderer.glyph_count(), 2);
+    assert!(renderer.atlas().cached_glyph_count() >= 2);
+
+    // Clearing the atlas empties the cache and bumps generation
+    let gen_before = renderer.atlas().generation();
+    renderer.atlas_mut().clear();
+    assert_eq!(renderer.atlas().cached_glyph_count(), 0);
+    assert_eq!(renderer.atlas().generation(), gen_before + 1);
 }
