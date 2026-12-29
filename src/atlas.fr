@@ -90,7 +90,7 @@ pub struct GlyphCacheKey {
     pub glyph_id: GlyphId,
     /// Rasterization pixel size quantized to tenths of a pixel (`(px * 10.0).round() as u32`).
     pub size_tenths: u32,
-    /// Horizontal subpixel phase bin (`0..4`).
+    /// Horizontal subpixel phase bin (`0..4`), in quarters of a pixel.
     pub subpixel_bin: u8,
     /// `true` for 8-bit Signed Distance Field glyphs, `false` for analytic alpha coverage.
     pub is_sdf: bool,
@@ -148,6 +148,9 @@ pub struct CachedGlyph {
     /// Whether this entry stores an SDF rather than direct alpha coverage.
     pub is_sdf: bool,
 }
+
+/// The glyphs kept from one frame to the next.
+const MAX_CACHED: usize = 8192;
 
 #[derive(Copy, Clone, Debug)]
 struct CacheEntry {
@@ -211,7 +214,7 @@ impl GlyphAtlas {
             texture,
             view,
             sampler,
-            cache: LruCache::new(8192),
+            cache: LruCache::unbounded(),
             generation: 1,
             texture_generation: 1,
         })
@@ -295,17 +298,7 @@ impl GlyphAtlas {
                 is_sdf: key.is_sdf,
                 ..CachedGlyph::default()
             };
-            if let Some((_, evicted)) = self.cache.push(
-                key,
-                CacheEntry {
-                    glyph: empty,
-                    alloc_id: None,
-                },
-            ) {
-                if let Some(old_id) = evicted.alloc_id {
-                    self.allocator.deallocate(old_id);
-                }
-            }
+            self.store(key, empty, None);
             return Ok(empty);
         }
 
@@ -399,18 +392,29 @@ impl GlyphAtlas {
             height: rect.height,
             is_sdf: key.is_sdf,
         };
-        if let Some((_, evicted)) = self.cache.push(
-            key,
-            CacheEntry {
-                glyph: entry,
-                alloc_id: Some(alloc.id),
-            },
-        ) {
-            if let Some(old_id) = evicted.alloc_id {
-                self.allocator.deallocate(old_id);
+        self.store(key, entry, Some(alloc.id));
+        Ok(entry)
+    }
+
+    /// Caches a glyph, and frees the place of an older one under the same key.
+    fn store(&mut self, key: GlyphCacheKey, glyph: CachedGlyph, alloc_id: Option<AllocId>) {
+        let old = self.cache.put(key, CacheEntry { glyph, alloc_id });
+        if let Some(id) = old.and_then(|e| e.alloc_id) {
+            self.allocator.deallocate(id);
+        }
+    }
+
+    /// Drops the least recently used glyphs above `MAX_CACHED`. Only between frames: a glyph of
+    /// the current frame must keep its place until it is drawn.
+    pub(crate) fn trim(&mut self) {
+        while self.cache.len() > MAX_CACHED {
+            let Some((_, old)) = self.cache.pop_lru() else {
+                break;
+            };
+            if let Some(id) = old.alloc_id {
+                self.allocator.deallocate(id);
             }
         }
-        Ok(entry)
     }
 
     /// Looks up a cached glyph (promoting it to MRU) or rasterizes and incrementally uploads

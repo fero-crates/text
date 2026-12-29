@@ -564,6 +564,7 @@ impl TextRenderer {
         let mut instance_floats: Vec<f32> = Vec::new();
         let mut had_in_place_reset = false;
 
+        self.atlas.trim();
         loop {
             instance_floats.clear();
             let mut frame_gen = self.atlas.generation();
@@ -584,8 +585,9 @@ impl TextRenderer {
                     } else {
                         (g.font_size * sf, inv_sf)
                     };
-                    let key =
-                        GlyphCacheKey::new(g.font_id, g.glyph_id, rast_px, g.subpixel_bin, is_sdf);
+                    let (pixel, bin) =
+                        split_position((item.x + g.x) * sf, item.layout.subpixel_bins());
+                    let key = GlyphCacheKey::new(g.font_id, g.glyph_id, rast_px, bin, is_sdf);
                     let cached = self
                         .atlas
                         .get_or_insert(device, queue, font, key, sdf_spread)?;
@@ -616,11 +618,7 @@ impl TextRenderer {
 
                     let quad_w = (cached.width as f32) * draw_scale;
                     let quad_h = (cached.height as f32) * draw_scale;
-                    let pen_x = if is_sdf {
-                        item.x + g.x
-                    } else {
-                        ((item.x + g.x) * sf).floor() * inv_sf
-                    };
+                    let pen_x = if is_sdf { item.x + g.x } else { pixel * inv_sf };
                     let base_y = if is_sdf {
                         item.y + g.baseline_y
                     } else {
@@ -708,6 +706,20 @@ impl TextRenderer {
     }
 }
 
+/// Splits a horizontal position in device pixels into a whole pixel and the quarter of it that the
+/// glyph is rasterized at. `bins` is the number of positions wanted: 1 for whole pixels only, 2 for
+/// halves, more for quarters.
+fn split_position(x: f32, bins: u8) -> (f32, u8) {
+    let whole = x.floor();
+    let quarter = (((x - whole) * 4.0) as u8).min(3);
+    let bin = match bins {
+        0 | 1 => 0,
+        2 => quarter / 2 * 2,
+        _ => quarter,
+    };
+    (whole, bin)
+}
+
 fn build_bind_group(
     device: &Device,
     bgl: &BindGroupLayout,
@@ -747,4 +759,23 @@ fn screen_ortho_mat4(width: f32, height: f32) -> Mat4 {
         Vec4::new(0.0, 0.0, 1.0, 0.0),
         Vec4::new(-1.0, 1.0, 0.0, 1.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bins_come_from_device_pixels() {
+        // Layout position 10.5 at scale 2 is a whole device pixel, 10.25 is half of one.
+        assert_eq!(split_position(10.5 * 2.0, 4), (21.0, 0));
+        assert_eq!(split_position(10.25 * 2.0, 4), (20.0, 2));
+        // An origin that is not whole counts too.
+        assert_eq!(split_position(0.5 + 3.25, 4), (3.0, 3));
+        assert_eq!(split_position(-0.25, 4), (-1.0, 3));
+        assert_eq!(split_position(1.999, 8), (1.0, 3));
+        assert_eq!(split_position(1.8, 2), (1.0, 2));
+        assert_eq!(split_position(1.3, 2), (1.0, 0));
+        assert_eq!(split_position(1.8, 1), (1.0, 0));
+    }
 }
